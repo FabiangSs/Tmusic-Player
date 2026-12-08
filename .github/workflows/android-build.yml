@@ -94,6 +94,7 @@ jobs:
         id: abis
         run: |
           set -euo pipefail
+          rm -f app/src/main/jniLibs/*/libc++_shared.so
           abis=""
           for dir in app/src/main/jniLibs/*/; do
             [ -d "$dir" ] || continue
