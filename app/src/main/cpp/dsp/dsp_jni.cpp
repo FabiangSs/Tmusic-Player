@@ -91,6 +91,9 @@ Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeResponseDb(
 JNIEXPORT jdoubleArray JNICALL
 Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeResponseCurve(
         JNIEnv* env, jobject, jlong handle, jdoubleArray freqs) {
+    if (freqs == nullptr) {
+        return nullptr;
+    }
     auto* eq = toEq(handle);
     const jsize n = env->GetArrayLength(freqs);
     jdoubleArray out = env->NewDoubleArray(n);
@@ -112,10 +115,6 @@ Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeResponseCurve(
     return out;
 }
 
-/**
- * Processes an interleaved float buffer in place. Used by the DSP tab's
- * self-test and by any future audio path that hands buffers to the engine.
- */
 JNIEXPORT void JNICALL
 Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeProcess(
         JNIEnv* env, jobject, jlong handle, jfloatArray buffer, jint frames, jint channels) {
@@ -133,7 +132,9 @@ Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeProcess(
     if (data == nullptr) {
         return;
     }
-    eq->prepare(eq->sampleRate(), channels);
+    if (eq->channelCount() != channels) {
+        eq->prepare(eq->sampleRate(), channels);
+    }
     eq->process(data, frames);
     env->ReleaseFloatArrayElements(buffer, data, 0);
 }
