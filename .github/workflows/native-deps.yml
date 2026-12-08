@@ -138,8 +138,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential autoconf automake libtool pkg-config \
-            ninja-build meson gperf nasm yasm unzip wget git python3
+            build-essential autoconf automake libtool libtool-bin gettext \
+            pkg-config ninja-build meson gperf nasm yasm unzip wget git \
+            python3 python3-pip cmake patch
+          echo "== host tools"
+          bash --version | head -1
+          meson --version
+          ninja --version
+          pkg-config --version
+          nasm -v
+          df -h /
+          free -h
 
       - name: Fetch Android SDK, NDK and sources
         if: steps.cache.outputs.cache-hit != 'true'
@@ -160,23 +169,72 @@ jobs:
         id: build
         if: steps.cache.outputs.cache-hit != 'true'
         continue-on-error: true
+        shell: bash
         working-directory: native/mpv-android/buildscripts
         run: |
-          ./buildall.sh --arch "${{ matrix.arch }}" mpv
+          set -o pipefail
+          ./buildall.sh --arch "${{ matrix.arch }}" mpv \
+            2>&1 | tee "$RUNNER_TEMP/libmpv-${{ matrix.arch }}.log"
 
-      - name: Show meson log on failure
+      - name: Diagnose build failure
+        id: diagnose
         if: steps.cache.outputs.cache-hit != 'true' && steps.build.outcome == 'failure'
-        working-directory: native/mpv-android/buildscripts
+        shell: bash
         run: |
-          build_dir="deps/mpv/_build_${{ matrix.arch }}"
-          if [ -f "$build_dir/meson-logs/meson-log.txt" ]; then
-            tail -n 200 "$build_dir/meson-logs/meson-log.txt"
-          fi
+          set -uo pipefail
+          LOG="$RUNNER_TEMP/libmpv-${{ matrix.arch }}.log"
+          BS="native/mpv-android/buildscripts"
+
+          echo "==== environment ===="
+          nproc; free -h | head -2; df -h / | tail -1
+          meson --version; ninja --version; pkg-config --version
+
+          # Collect the most useful diagnostics into one block. FFmpeg and the
+          # autotools projects write config.log next to their build dir; meson
+          # projects write meson-logs/meson-log.txt.
+          DIAG=/tmp/diagnose.txt
+          : > "$DIAG"
+          for f in $(find "$BS/deps" -maxdepth 3 -name config.log -o -maxdepth 3 -name meson-log.txt 2>/dev/null | head -10); do
+            echo "==== $f (tail) ====" >> "$DIAG"
+            tail -n 40 "$f" >> "$DIAG" 2>/dev/null || true
+          done
+          echo "==== errors from build log ====" >> "$DIAG"
+          grep -n -i -E "error:|fatal|no such file|cannot find|not found|no space left|permission denied|meson.build:[0-9]+|configure: error" "$LOG" | tail -n 40 >> "$DIAG" || true
+          echo "==== build log tail ====" >> "$DIAG"
+          tail -n 50 "$LOG" >> "$DIAG" 2>/dev/null || true
+
+          cat "$DIAG"
+          {
+            echo "### libmpv ${{ matrix.abi }} — build failed"
+            echo '```'
+            cat "$DIAG"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Public annotation: the only way to read this without repository
+          # admin rights. Keep it short but specific.
+          ANNOT=$(grep -i -E "error|fatal|cannot|not found|no space" "$DIAG" | grep -v "^\s*$" | tail -n 15 | cut -c1-300 | tr '\n' '|')
+          echo "::error title=libmpv ${{ matrix.abi }} build failed::${ANNOT:0:5000}"
 
       - name: Stage libraries and headers
         if: steps.cache.outputs.cache-hit == 'true' || steps.build.outcome == 'success'
         run: |
           bash scripts/collect-native-libs.sh "${{ matrix.arch }}" "${{ matrix.abi }}"
+
+      - name: Upload build log
+        if: steps.build.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmpv-log-${{ matrix.abi }}
+          path: ${{ runner.temp }}/libmpv-${{ matrix.arch }}.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Fail the job when the primary ABI produced no library
+        if: steps.cache.outputs.cache-hit != 'true' && steps.build.outcome == 'failure' && matrix.arch == 'arm64'
+        run: |
+          echo "::error title=arm64-v8a::libmpv failed for the primary ABI; see the annotation and the uploaded log artifact."
+          exit 1
 
       - name: Upload native libraries
         if: steps.cache.outputs.cache-hit == 'true' || steps.build.outcome == 'success'
@@ -199,6 +257,6 @@ jobs:
             elif [ "${{ steps.build.outcome }}" = "success" ]; then
               echo "- compilado desde fuentes (buildscripts @ ${{ steps.src.outputs.sha }}, NDK ${{ steps.versions.outputs.ndk }}, FFmpeg ${{ steps.versions.outputs.ffmpeg }})"
             else
-              echo "- :x: la compilación nativa falló para esta ABI (ver logs). Las demás ABIs continúan."
+              echo "- :x: la compilación nativa falló para esta ABI (ver anotación y artifact libmpv-log-${{ matrix.abi }}). Las demás ABIs continúan."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
