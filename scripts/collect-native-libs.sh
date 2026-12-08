@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 # Stage libmpv + FFmpeg shared objects and the matching public mpv headers.
-# The prefix cache intentionally contains only the installed prefix, not the
-# source checkout, so header discovery must not assume deps/mpv is present.
 set -Eeuo pipefail
 
 ARCH="${1:?missing mpv arch (arm64|armv7l|x86|x86_64)}"
@@ -36,6 +34,7 @@ READELF="$TOOLCHAIN_BIN/llvm-readelf"
 STRIP="$TOOLCHAIN_BIN/llvm-strip"
 [ -x "$READELF" ] || fail "llvm-readelf not found in $NDK_DIR"
 
+rm -rf "$OUT_JNI"
 mkdir -p "$OUT_JNI" "$OUT_INC"
 echo "== staging $ARCH ($ABI) from $PREFIX"
 echo "== NDK: $NDK_DIR"
@@ -45,9 +44,7 @@ libs=("$PREFIX"/lib/*.so)
 [ ${#libs[@]} -gt 0 ] || fail "no shared libraries in $PREFIX/lib"
 for lib in "${libs[@]}"; do
   [ -f "$lib" ] || fail "broken or missing shared library: $lib"
-  # CMake/AGP stages the NDK-matched libc++_shared.so automatically because
-  # the JNI targets use ANDROID_STL=c++_shared. Do not also stage the copy
-  # from mpv's prefix: AGP rejects duplicate jniLibs-vs-CMake entries.
+  # CMake/AGP packages the ABI-matched libc++_shared.so via ANDROID_STL=c++_shared.
   if [ "$(basename "$lib")" = "libc++_shared.so" ]; then
     echo "== skip prefix libc++_shared.so (provided by CMake/NDK)"
     continue
@@ -56,22 +53,39 @@ for lib in "${libs[@]}"; do
 done
 [ -f "$OUT_JNI/libmpv.so" ] || fail "libmpv.so was not staged"
 
-# Copy any NDK-provided shared dependency that is not already in the prefix.
-# Parse the bracketed SONAME from llvm-readelf rather than relying on columns.
+# Verify DT_NEEDED entries only reference staged libs, CMake's libc++_shared.so,
+# or Android OS system libraries (never copy NDK sysroot stubs into the APK).
 for so in "$OUT_JNI"/*.so; do
   while IFS= read -r needed; do
     [ -n "$needed" ] || continue
-    # The app's CMake targets package the NDK-matched C++ runtime.
-    [ "$needed" = "libc++_shared.so" ] && continue
     [ -f "$OUT_JNI/$needed" ] && continue
-    candidate="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path '*/sysroot/usr/lib/*' -name "$needed" -type f 2>/dev/null | head -n1 || true)"
-    if [ -n "$candidate" ]; then
-      cp -Lf "$candidate" "$OUT_JNI/$needed"
-    else
-      echo "warning: unresolved DT_NEEDED $needed from $(basename "$so")" >&2
-    fi
+    case "$needed" in
+      libc++_shared.so|libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libEGL.so|libGLESv2.so|libGLESv3.so|libOpenSLES.so|libmediandk.so|libvulkan.so|libaaudio.so)
+        continue
+        ;;
+      *)
+        echo "warning: unresolved DT_NEEDED $needed from $(basename "$so")" >&2
+        ;;
+    esac
   done < <("$READELF" -d "$so" 2>/dev/null | awk -F'[][]' '/NEEDED/ {print $2}')
 done
+
+# Sanity check: make sure every staged .so actually matches the target ABI.
+case "$ABI" in
+  arm64-v8a)   expected_arch="AArch64" ;;
+  armeabi-v7a) expected_arch="ARM" ;;
+  x86)         expected_arch="80386" ;;
+  x86_64)      expected_arch="X86-64" ;;
+  *)           expected_arch="" ;;
+esac
+if [ -n "$expected_arch" ]; then
+  for so in "$OUT_JNI"/*.so; do
+    machine="$("$READELF" -h "$so" 2>/dev/null | awk -F: '/Machine:/ {print $2}')"
+    if ! echo "$machine" | grep -qi "$expected_arch"; then
+      fail "$(basename "$so") has wrong ELF arch '$machine' for $ABI (expected $expected_arch)"
+    fi
+  done
+fi
 
 if [ -x "$STRIP" ]; then
   for so in "$OUT_JNI"/*.so; do
@@ -79,9 +93,6 @@ if [ -x "$STRIP" ]; then
   done
 fi
 
-# First use headers installed by meson. If a restored prefix lacks them, use
-# the source checkout if present; otherwise clone upstream mpv headers. The
-# public client API is stable and these headers are needed only to compile JNI.
 HEADER_DIR=""
 for candidate in "$PREFIX/include/mpv" "$BUILDSCRIPTS/deps/mpv/include"; do
   if [ -f "$candidate/client.h" ]; then HEADER_DIR="$candidate"; break; fi
