@@ -45,6 +45,13 @@ libs=("$PREFIX"/lib/*.so)
 [ ${#libs[@]} -gt 0 ] || fail "no shared libraries in $PREFIX/lib"
 for lib in "${libs[@]}"; do
   [ -f "$lib" ] || fail "broken or missing shared library: $lib"
+  # CMake/AGP stages the NDK-matched libc++_shared.so automatically because
+  # the JNI targets use ANDROID_STL=c++_shared. Do not also stage the copy
+  # from mpv's prefix: AGP rejects duplicate jniLibs-vs-CMake entries.
+  if [ "$(basename "$lib")" = "libc++_shared.so" ]; then
+    echo "== skip prefix libc++_shared.so (provided by CMake/NDK)"
+    continue
+  fi
   cp -Lf "$lib" "$OUT_JNI/"
 done
 [ -f "$OUT_JNI/libmpv.so" ] || fail "libmpv.so was not staged"
@@ -54,6 +61,8 @@ done
 for so in "$OUT_JNI"/*.so; do
   while IFS= read -r needed; do
     [ -n "$needed" ] || continue
+    # The app's CMake targets package the NDK-matched C++ runtime.
+    [ "$needed" = "libc++_shared.so" ] && continue
     [ -f "$OUT_JNI/$needed" ] && continue
     candidate="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path '*/sysroot/usr/lib/*' -name "$needed" -type f 2>/dev/null | head -n1 || true)"
     if [ -n "$candidate" ]; then
