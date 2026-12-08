@@ -114,8 +114,10 @@ jobs:
           set -euo pipefail
           ndk="$(grep -E '^mpvNdkVersion=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')"
           SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          yes | "$SDKMANAGER" --install "ndk;$ndk" "platforms;android-35" "build-tools;35.0.0"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          # Do not pipe yes into --install: with pipefail, sdkmanager closing
+          # stdin makes yes exit 141 and fails an otherwise successful install.
+          "$SDKMANAGER" --install "ndk;$ndk" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Build debug APK
         if: ${{ (inputs.build_type || 'debug') != 'release' }}
