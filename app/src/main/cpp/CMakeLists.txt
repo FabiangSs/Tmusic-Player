@@ -14,6 +14,9 @@ add_library(dspengine SHARED
 target_include_directories(dspengine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dsp)
 find_library(ANDROID_LOG_LIB log)
 target_link_libraries(dspengine ${ANDROID_LOG_LIB})
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_link_options(dspengine PRIVATE "-Wl,-z,max-page-size=16384")
+endif()
 
 # ---------------------------------------------------------------------------
 # libmpv JNI bridge. libmpv.so and its headers are produced by the GitHub
@@ -27,6 +30,11 @@ set(MPV_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/mpv/include")
 if(EXISTS "${MPV_LIB}" AND EXISTS "${MPV_INCLUDE}/mpv/client.h")
     add_library(mpv_jni SHARED mpv/mpv_jni.cpp)
     target_include_directories(mpv_jni PRIVATE ${MPV_INCLUDE})
+    target_link_options(mpv_jni PRIVATE
+            "-Wl,-rpath-link,${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        target_link_options(mpv_jni PRIVATE "-Wl,-z,max-page-size=16384")
+    endif()
     target_link_libraries(mpv_jni ${MPV_LIB} ${ANDROID_LOG_LIB} android)
     message(STATUS "libmpv found for ${ANDROID_ABI}: building mpv_jni")
 else()
