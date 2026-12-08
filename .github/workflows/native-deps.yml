@@ -149,6 +149,18 @@ jobs:
             echo "No usable prefix for ${{ matrix.abi }}; the build step will run."
           fi
 
+      - name: Install NDK for cached-prefix staging
+        if: steps.prefix.outputs.ready == 'true'
+        env:
+          NDK_VERSION: ${{ steps.versions.outputs.ndk }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
       - name: Install host build tools
         if: steps.prefix.outputs.ready != 'true'
         run: |
