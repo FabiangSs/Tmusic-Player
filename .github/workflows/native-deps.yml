@@ -126,32 +126,54 @@ jobs:
           fi
           echo "NDK $app_ndk matches buildscripts."
 
+      # Restore-only cache: a prefix is saved later, and only when the build
+      # really succeeded. Saving from a failed run would poison the cache with a
+      # directory that has no libmpv.so (that is exactly what happened on the
+      # first attempt and made the next run skip the build and fail at staging).
       - name: Restore libmpv prefix cache
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: native/mpv-android/buildscripts/prefix/${{ matrix.arch }}
-          key: libmpv-${{ matrix.abi }}-buildscripts-${{ steps.src.outputs.sha }}-ndk${{ steps.versions.outputs.ndk }}-ffmpeg${{ steps.versions.outputs.ffmpeg }}-mpv${{ inputs.mpv_version || 'master' }}
+          key: libmpv-v2-${{ matrix.abi }}-buildscripts-${{ steps.src.outputs.sha }}-ndk${{ steps.versions.outputs.ndk }}-ffmpeg${{ steps.versions.outputs.ffmpeg }}-mpv${{ inputs.mpv_version || 'master' }}
+
+      - name: Verify restored prefix
+        id: prefix
+        run: |
+          set -euo pipefail
+          if [ -f "native/mpv-android/buildscripts/prefix/${{ matrix.arch }}/lib/libmpv.so" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing cached prefix for ${{ matrix.abi }}."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "No usable prefix for ${{ matrix.abi }}; the build step will run."
+          fi
 
       - name: Install host build tools
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.prefix.outputs.ready != 'true'
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential autoconf automake libtool libtool-bin gettext \
             pkg-config ninja-build meson gperf nasm yasm unzip wget git \
             python3 python3-pip cmake patch
+          # mpv master tracks a recent meson; prefer a current release over the
+          # distro package when it can be installed (best effort only).
+          sudo python3 -m pip install --break-system-packages "meson>=1.5,<2" >/dev/null 2>&1 \
+            || python3 -m pip install --user --break-system-packages "meson>=1.5,<2" >/dev/null 2>&1 \
+            || echo "::warning::could not upgrade meson; using the distro version"
           echo "== host tools"
           bash --version | head -1
-          meson --version
-          ninja --version
-          pkg-config --version
-          nasm -v
+          echo "meson  $(command -v meson) $(meson --version)"
+          echo "ninja  $(ninja --version)"
+          echo "pkgconfig $(pkg-config --version)"
+          echo "nasm   $(nasm -v)"
           df -h /
           free -h
 
       - name: Fetch Android SDK, NDK and sources
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.prefix.outputs.ready != 'true'
         working-directory: native/mpv-android/buildscripts
         env:
           IN_CI: "1"
@@ -167,18 +189,19 @@ jobs:
 
       - name: Build libmpv and dependencies
         id: build
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.prefix.outputs.ready != 'true'
         continue-on-error: true
         shell: bash
         working-directory: native/mpv-android/buildscripts
         run: |
           set -o pipefail
+          echo "meson in use: $(command -v meson) $(meson --version)"
           ./buildall.sh --arch "${{ matrix.arch }}" mpv \
             2>&1 | tee "$RUNNER_TEMP/libmpv-${{ matrix.arch }}.log"
 
       - name: Diagnose build failure
         id: diagnose
-        if: steps.cache.outputs.cache-hit != 'true' && steps.build.outcome == 'failure'
+        if: steps.prefix.outputs.ready != 'true' && steps.build.outcome == 'failure'
         shell: bash
         run: |
           set -uo pipefail
@@ -187,21 +210,26 @@ jobs:
 
           echo "==== environment ===="
           nproc; free -h | head -2; df -h / | tail -1
-          meson --version; ninja --version; pkg-config --version
+          command -v meson && meson --version
+          ninja --version; pkg-config --version
 
-          # Collect the most useful diagnostics into one block. FFmpeg and the
-          # autotools projects write config.log next to their build dir; meson
-          # projects write meson-logs/meson-log.txt.
+          # FFmpeg and autotools projects write config.log; meson projects write
+          # meson-logs/meson-log.txt. Both carry the real reason for a failure.
           DIAG=/tmp/diagnose.txt
           : > "$DIAG"
-          for f in $(find "$BS/deps" -maxdepth 3 -name config.log -o -maxdepth 3 -name meson-log.txt 2>/dev/null | head -10); do
-            echo "==== $f (tail) ====" >> "$DIAG"
-            tail -n 40 "$f" >> "$DIAG" 2>/dev/null || true
-          done
-          echo "==== errors from build log ====" >> "$DIAG"
-          grep -n -i -E "error:|fatal|no such file|cannot find|not found|no space left|permission denied|meson.build:[0-9]+|configure: error" "$LOG" | tail -n 40 >> "$DIAG" || true
-          echo "==== build log tail ====" >> "$DIAG"
-          tail -n 50 "$LOG" >> "$DIAG" 2>/dev/null || true
+          while IFS= read -r f; do
+            {
+              echo "==== $f (tail) ===="
+              tail -n 50 "$f"
+            } >> "$DIAG" 2>/dev/null || true
+          done < <(find "$BS/deps" -maxdepth 3 \( -name config.log -o -name meson-log.txt \) 2>/dev/null | head -10)
+
+          {
+            echo "==== errors from build log ===="
+            grep -n -i -E "error:|fatal|no such file|cannot find|not found|no space left|permission denied|command not found|meson.build:[0-9]+|configure: error|Dependency .* not found" "$LOG" | tail -n 40 || true
+            echo "==== build log tail ===="
+            tail -n 60 "$LOG" || true
+          } >> "$DIAG"
 
           cat "$DIAG"
           {
@@ -211,13 +239,21 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Public annotation: the only way to read this without repository
-          # admin rights. Keep it short but specific.
-          ANNOT=$(grep -i -E "error|fatal|cannot|not found|no space" "$DIAG" | grep -v "^\s*$" | tail -n 15 | cut -c1-300 | tr '\n' '|')
-          echo "::error title=libmpv ${{ matrix.abi }} build failed::${ANNOT:0:5000}"
+          # Public annotation: readable without repository admin rights, unlike
+          # the job log archive.
+          ANNOT=$(grep -i -E "error|fatal|cannot|not found|no space|not allowed|unknown option" "$DIAG" \
+            | tail -n 18 | cut -c1-280 | tr '\n' '|')
+          echo "::error title=libmpv ${{ matrix.abi }} build failed::${ANNOT:0:5500}"
+
+      - name: Save libmpv prefix
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: native/mpv-android/buildscripts/prefix/${{ matrix.arch }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
 
       - name: Stage libraries and headers
-        if: steps.cache.outputs.cache-hit == 'true' || steps.build.outcome == 'success'
+        if: steps.prefix.outputs.ready == 'true' || steps.build.outcome == 'success'
         run: |
           bash scripts/collect-native-libs.sh "${{ matrix.arch }}" "${{ matrix.abi }}"
 
@@ -230,14 +266,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Fail the job when the primary ABI produced no library
-        if: steps.cache.outputs.cache-hit != 'true' && steps.build.outcome == 'failure' && matrix.arch == 'arm64'
-        run: |
-          echo "::error title=arm64-v8a::libmpv failed for the primary ABI; see the annotation and the uploaded log artifact."
-          exit 1
-
       - name: Upload native libraries
-        if: steps.cache.outputs.cache-hit == 'true' || steps.build.outcome == 'success'
+        if: steps.prefix.outputs.ready == 'true' || steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: mpv-native-${{ matrix.abi }}
@@ -247,16 +277,22 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Fail the job when the primary ABI produced no library
+        if: steps.prefix.outputs.ready != 'true' && steps.build.outcome == 'failure' && matrix.arch == 'arm64'
+        run: |
+          echo "::error title=arm64-v8a::libmpv failed for the primary ABI; see the annotation above and the libmpv-log-${{ matrix.abi }} artifact."
+          exit 1
+
       - name: Summary
         if: always()
         run: |
           {
             echo "### libmpv · ${{ matrix.abi }}"
-            if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
-              echo "- prefix restaurado de caché (sin recompilar)"
+            if [ "${{ steps.prefix.outputs.ready }}" = "true" ]; then
+              echo "- prefix válido restaurado de caché (sin recompilar)"
             elif [ "${{ steps.build.outcome }}" = "success" ]; then
               echo "- compilado desde fuentes (buildscripts @ ${{ steps.src.outputs.sha }}, NDK ${{ steps.versions.outputs.ndk }}, FFmpeg ${{ steps.versions.outputs.ffmpeg }})"
             else
-              echo "- :x: la compilación nativa falló para esta ABI (ver anotación y artifact libmpv-log-${{ matrix.abi }}). Las demás ABIs continúan."
+              echo "- :x: la compilación nativa falló para esta ABI (ver anotación y artifact libmpv-log-${{ matrix.abi }})"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
