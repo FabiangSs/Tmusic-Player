@@ -1,0 +1,22 @@
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Generated native artifacts (produced by CI, never committed)
+app/src/main/jniLibs/
+app/src/main/cpp/thirdparty/
+native-build/
+
+# Signing material must never be committed
+keystore.properties
+*.jks
+*.keystore
+
+# OS noise
+.DS_Store

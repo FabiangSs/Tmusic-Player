@@ -1,0 +1,22 @@
+MPV Audio Workstation
+Copyright (C) 2026 FabianGS and contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+
+The full text of GNU GPL v3 is available at
+https://www.gnu.org/licenses/gpl-3.0.txt and must be shipped with any binary
+distribution of this application.
+
+Why GPLv3: the application bundles libmpv built with mpv's default
+configuration, which is GPLv2-or-later. See docs/LICENSES.md for the complete
+third-party inventory and how to switch mpv to an LGPL build.

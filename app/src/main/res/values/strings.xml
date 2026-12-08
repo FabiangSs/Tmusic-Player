@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MPV Audio Workstation</string>
+
+    <string name="tab_player">Player</string>
+    <string name="tab_terminal">Terminal</string>
+    <string name="tab_dsp">DSP</string>
+
+    <string name="player_open_file">Abrir archivo</string>
+    <string name="player_open_folder">Abrir carpeta</string>
+    <string name="player_library">Biblioteca</string>
+    <string name="player_queue">Cola</string>
+    <string name="player_info">Info</string>
+    <string name="player_scan_library">Escanear biblioteca</string>
+    <string name="player_nothing_playing">Nada en reproducción</string>
+    <string name="player_prev">Anterior</string>
+    <string name="player_next">Siguiente</string>
+    <string name="player_play">Reproducir</string>
+    <string name="player_pause">Pausar</string>
+    <string name="player_stop">Detener</string>
+    <string name="player_volume">Volumen</string>
+
+    <string name="terminal_placeholder">Comando… (help para ver la lista)</string>
+    <string name="terminal_send">Ejecutar</string>
+    <string name="terminal_clear">Limpiar</string>
+    <string name="terminal_backend">Backend</string>
+
+    <string name="dsp_eq">Ecualizador paramétrico</string>
+    <string name="dsp_response">Respuesta en frecuencia</string>
+    <string name="dsp_reset">Restablecer</string>
+
+    <string name="notification_channel_playback">Reproducción</string>
+    <string name="notification_channel_playback_desc">Controles de reproducción de MPV Audio Workstation</string>
+
+    <string name="engine_unavailable">libmpv no está incluido en este APK</string>
+    <string name="sdk_unavailable">Motor DSP nativo no disponible</string>
+</resources>
