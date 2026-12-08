@@ -25,23 +25,35 @@ if [ ! -f "$PREFIX/lib/libmpv.so" ]; then
   exit 1
 fi
 
-NDK_DIR="$(find "$BUILDSCRIPTS/sdk" -maxdepth 1 -type d -name 'android-ndk-*' 2>/dev/null | head -n1 || true)"
+# A restored prefix cache does not contain the Android SDK/NDK. Prefer the
+# buildscripts SDK when present, then fall back to the runner's installed NDK.
+NDK_DIR="$(find "$BUILDSCRIPTS/sdk" -maxdepth 1 -type d -name 'android-ndk-*' 2>/dev/null | sort -V | tail -n1 || true)"
+if [ -z "$NDK_DIR" ] && [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
+  NDK_DIR="$ANDROID_NDK_HOME"
+fi
 if [ -z "$NDK_DIR" ]; then
-  echo "error: Android NDK not found under $BUILDSCRIPTS/sdk" >&2
+  SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -n "$SDK_ROOT" ] && [ -d "$SDK_ROOT/ndk" ]; then
+    NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1 || true)"
+  fi
+fi
+if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt" ]; then
+  echo "error: Android NDK not found (checked buildscripts/sdk, ANDROID_NDK_HOME and Android SDK ndk/)" >&2
   exit 1
 fi
-TOOLCHAIN_BIN="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -maxdepth 2 -type d -name bin | head -n1)"
+
+TOOLCHAIN_BIN="$(find "$NDK_DIR/toolchains/llvm/prebuilt" -mindepth 2 -maxdepth 2 -type d -name bin | head -n1)"
 READELF="$TOOLCHAIN_BIN/llvm-readelf"
 STRIP="$TOOLCHAIN_BIN/llvm-strip"
 
 if [ ! -x "$READELF" ]; then
-  echo "error: llvm-readelf not found in $NDK_DIR" >&2
+  echo "error: llvm-readelf not found under $NDK_DIR/toolchains/llvm/prebuilt" >&2
   exit 1
 fi
 
 mkdir -p "$OUT_JNI" "$OUT_INC"
 
-echo "== collecting libraries for $ARCH ($ABI)"
+echo "== collecting libraries for $ARCH ($ABI) using NDK: $NDK_DIR"
 shopt -s nullglob
 libs=("$PREFIX"/lib/*.so)
 if [ ${#libs[@]} -eq 0 ]; then
