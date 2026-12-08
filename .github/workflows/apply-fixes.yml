@@ -1,0 +1,477 @@
+.github/workflows/apply-fixes.yml
+
+name: Apply build fixes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply-fixes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Write fixed source, manifest, resource and script files
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          from pathlib import Path
+
+          FILES = {
+              "app/proguard-rules.pro": r'''# JNI entry points are resolved by name from Kotlin; nothing to keep beyond defaults.
+          -keepclasseswithmembernames class * {
+              native <methods>;
+          }
+          -keep class com.fabiangs.mpvworkstation.playback.MpvNative { *; }
+          -keep class com.fabiangs.mpvworkstation.dsp.DspNative { *; }
+          ''',
+
+              "app/src/main/cpp/CMakeLists.txt": r'''cmake_minimum_required(VERSION 3.22.1)
+          project(mpv_audio_workstation LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+          add_library(dspengine SHARED
+                  dsp/dsp_engine.cpp
+                  dsp/dsp_jni.cpp)
+          target_include_directories(dspengine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/dsp)
+          find_library(ANDROID_LOG_LIB log)
+          target_link_libraries(dspengine ${ANDROID_LOG_LIB})
+          if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+              target_link_options(dspengine PRIVATE "-Wl,-z,max-page-size=16384")
+          endif()
+
+          set(MPV_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libmpv.so")
+          set(MPV_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/mpv/include")
+
+          if(EXISTS "${MPV_LIB}" AND EXISTS "${MPV_INCLUDE}/mpv/client.h")
+              add_library(mpv_jni SHARED mpv/mpv_jni.cpp)
+              target_include_directories(mpv_jni PRIVATE ${MPV_INCLUDE})
+              target_link_options(mpv_jni PRIVATE
+                      "-Wl,-rpath-link,${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
+              if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+                  target_link_options(mpv_jni PRIVATE "-Wl,-z,max-page-size=16384")
+              endif()
+              target_link_libraries(mpv_jni ${MPV_LIB} ${ANDROID_LOG_LIB} android)
+              message(STATUS "libmpv found for ${ANDROID_ABI}: building mpv_jni")
+          else()
+              message(WARNING "libmpv.so or headers missing for ${ANDROID_ABI}: "
+                      "building without MPV JNI (engine will report unavailable)")
+          endif()
+          ''',
+
+              "app/src/main/cpp/dsp/dsp_jni.cpp": r'''#include <jni.h>
+
+          #include "dsp_engine.h"
+
+          #include <android/log.h>
+          #include <memory>
+
+          #define LOG_TAG "DspJni"
+          #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+
+          namespace {
+
+          mws::ParametricEq* toEq(jlong handle) {
+              return reinterpret_cast<mws::ParametricEq*>(handle);
+          }
+
+          } // namespace
+
+          extern "C" {
+
+          JNIEXPORT jlong JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeCreate(JNIEnv*, jobject) {
+              auto* eq = new mws::ParametricEq();
+              eq->prepare(eq->sampleRate(), 2);
+              return reinterpret_cast<jlong>(eq);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeDestroy(JNIEnv*, jobject, jlong handle) {
+              delete toEq(handle);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativePrepare(
+                  JNIEnv*, jobject, jlong handle, jdouble sampleRate, jint channels) {
+              auto* eq = toEq(handle);
+              if (eq != nullptr) {
+                  eq->prepare(sampleRate, channels);
+              }
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeSetBand(
+                  JNIEnv*, jobject, jlong handle, jint index, jint type,
+                  jdouble freq, jdouble gainDb, jdouble q) {
+              auto* eq = toEq(handle);
+              if (eq != nullptr) {
+                  eq->setBand(index, static_cast<mws::BandType>(type), freq, gainDb, q);
+              }
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeSetBandEnabled(
+                  JNIEnv*, jobject, jlong handle, jint index, jboolean enabled) {
+              auto* eq = toEq(handle);
+              if (eq != nullptr) {
+                  eq->setBandEnabled(index, enabled == JNI_TRUE);
+              }
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeSetPreamp(
+                  JNIEnv*, jobject, jlong handle, jdouble gainDb) {
+              auto* eq = toEq(handle);
+              if (eq != nullptr) {
+                  eq->setPreampDb(gainDb);
+              }
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeReset(JNIEnv*, jobject, jlong handle) {
+              auto* eq = toEq(handle);
+              if (eq != nullptr) {
+                  eq->reset();
+              }
+          }
+
+          JNIEXPORT jint JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandCount(JNIEnv*, jobject, jlong handle) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->bandCount() : 0;
+          }
+
+          JNIEXPORT jdouble JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeResponseDb(
+                  JNIEnv*, jobject, jlong handle, jdouble freq) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->responseDb(freq) : 0.0;
+          }
+
+          JNIEXPORT jdoubleArray JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeResponseCurve(
+                  JNIEnv* env, jobject, jlong handle, jdoubleArray freqs) {
+              if (freqs == nullptr) {
+                  return nullptr;
+              }
+              auto* eq = toEq(handle);
+              const jsize n = env->GetArrayLength(freqs);
+              jdoubleArray out = env->NewDoubleArray(n);
+              if (out == nullptr) {
+                  return nullptr;
+              }
+              jdouble* in = env->GetDoubleArrayElements(freqs, nullptr);
+              jdouble* res = env->GetDoubleArrayElements(out, nullptr);
+              if (in == nullptr || res == nullptr) {
+                  if (in != nullptr) env->ReleaseDoubleArrayElements(freqs, in, JNI_ABORT);
+                  if (res != nullptr) env->ReleaseDoubleArrayElements(out, res, 0);
+                  return out;
+              }
+              for (jsize i = 0; i < n; ++i) {
+                  res[i] = eq != nullptr ? eq->responseDb(in[i]) : 0.0;
+              }
+              env->ReleaseDoubleArrayElements(freqs, in, JNI_ABORT);
+              env->ReleaseDoubleArrayElements(out, res, 0);
+              return out;
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeProcess(
+                  JNIEnv* env, jobject, jlong handle, jfloatArray buffer, jint frames, jint channels) {
+              auto* eq = toEq(handle);
+              if (eq == nullptr || buffer == nullptr) {
+                  return;
+              }
+              const jsize length = env->GetArrayLength(buffer);
+              const jsize needed = frames * channels;
+              if (needed <= 0 || needed > length) {
+                  LOGW("nativeProcess: bad buffer size %d (need %d)", length, needed);
+                  return;
+              }
+              jfloat* data = env->GetFloatArrayElements(buffer, nullptr);
+              if (data == nullptr) {
+                  return;
+              }
+              if (eq->channelCount() != channels) {
+                  eq->prepare(eq->sampleRate(), channels);
+              }
+              eq->process(data, frames);
+              env->ReleaseFloatArrayElements(buffer, data, 0);
+          }
+
+          JNIEXPORT jdouble JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeSampleRate(JNIEnv*, jobject, jlong handle) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->sampleRate() : 0.0;
+          }
+
+          JNIEXPORT jdouble JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandFreq(JNIEnv*, jobject, jlong handle, jint index) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->bandFreq(index) : 0.0;
+          }
+
+          JNIEXPORT jdouble JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandGain(JNIEnv*, jobject, jlong handle, jint index) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->bandGain(index) : 0.0;
+          }
+
+          JNIEXPORT jdouble JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandQ(JNIEnv*, jobject, jlong handle, jint index) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? eq->bandQ(index) : 0.0;
+          }
+
+          JNIEXPORT jint JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandType(JNIEnv*, jobject, jlong handle, jint index) {
+              auto* eq = toEq(handle);
+              return eq != nullptr ? static_cast<jint>(eq->bandType(index)) : 0;
+          }
+
+          JNIEXPORT jboolean JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeBandEnabled(JNIEnv*, jobject, jlong handle, jint index) {
+              auto* eq = toEq(handle);
+              return (eq != nullptr && eq->bandEnabled(index)) ? JNI_TRUE : JNI_FALSE;
+          }
+
+          JNIEXPORT jint JNICALL
+          Java_com_fabiangs_mpvworkstation_dsp_DspNative_nativeApiLevel(JNIEnv*, jobject) {
+              return 1;
+          }
+
+          } // extern "C"
+          ''',
+
+              "app/src/main/cpp/mpv/mpv_jni.cpp": r'''#include <jni.h>
+          #include <mpv/client.h>
+          #include <android/log.h>
+
+          #include <atomic>
+          #include <cstdint>
+          #include <cstring>
+          #include <string>
+          #include <thread>
+          #include <vector>
+
+          #define LOG_TAG "MpvJni"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+          #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+
+          namespace {
+
+          JavaVM* g_vm = nullptr;
+
+          struct MpvHandle {
+              mpv_handle* mpv = nullptr;
+              jobject observer = nullptr;
+              std::thread eventThread;
+              std::atomic<bool> shuttingDown{false};
+          };
+
+          MpvHandle* toHandle(jlong handle) {
+              return reinterpret_cast<MpvHandle*>(handle);
+          }
+
+          jstring newSafeJString(JNIEnv* env, const char* utf8) {
+              if (utf8 == nullptr) {
+                  return nullptr;
+              }
+              std::vector<jchar> out;
+              const auto* s = reinterpret_cast<const uint8_t*>(utf8);
+              while (*s != 0) {
+                  uint32_t cp = 0xFFFD;
+                  if (*s < 0x80) {
+                      cp = *s++;
+                  } else if ((*s & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+                      cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+                      s += 2;
+                  } else if ((*s & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+                      cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+                      s += 3;
+                  } else if ((*s & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+                             (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+                      cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+                           ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+                      s += 4;
+                  } else {
+                      ++s;
+                  }
+                  if (cp <= 0xFFFF) {
+                      out.push_back(static_cast<jchar>(cp));
+                  } else if (cp <= 0x10FFFF) {
+                      cp -= 0x10000;
+                      out.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
+                      out.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
+                  } else {
+                      out.push_back(static_cast<jchar>(0xFFFD));
+                  }
+              }
+              return env->NewString(out.data(), static_cast<jsize>(out.size()));
+          }
+
+          void dispatchEvent(JNIEnv* env, jobject observer, jmethodID mid,
+                             jint type, const char* name, const char* data) {
+              jstring jName = newSafeJString(env, name);
+              jstring jData = newSafeJString(env, data);
+              env->CallVoidMethod(observer, mid, type, jName, jData);
+              if (jName != nullptr) env->DeleteLocalRef(jName);
+              if (jData != nullptr) env->DeleteLocalRef(jData);
+          }
+
+          void eventLoop(MpvHandle* h) {
+              JNIEnv* env = nullptr;
+              if (g_vm == nullptr || g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
+                  return;
+              }
+
+              jclass cls = env->GetObjectClass(h->observer);
+              jmethodID onEvent = env->GetMethodID(cls, "onMpvEvent",
+                                                   "(ILjava/lang/String;Ljava/lang/String;)V");
+              jmethodID onLog = env->GetMethodID(cls, "onMpvLog",
+                                                 "(Ljava/lang/String;Ljava/lang/String;)V");
+              if (onEvent == nullptr || onLog == nullptr) {
+                  LOGW("observer is missing onMpvEvent/onMpvLog");
+              }
+
+              while (!h->shuttingDown.load(std::memory_order_relaxed)) {
+                  mpv_event* event = mpv_wait_event(h->mpv, 0.2);
+                  if (event == nullptr || event->event_id == MPV_EVENT_NONE) {
+                      continue;
+                  }
+                  if (env->ExceptionCheck()) {
+                      env->ExceptionClear();
+                  }
+                  if (env->PushLocalFrame(8) < 0) {
+                      continue;
+                  }
+                  switch (event->event_id) {
+                      case MPV_EVENT_PROPERTY_CHANGE: {
+                          auto* prop = static_cast<mpv_event_property*>(event->data);
+                          if (prop != nullptr && prop->format == MPV_FORMAT_STRING && prop->data != nullptr) {
+                              const char* value = *static_cast<char**>(prop->data);
+                              if (onEvent != nullptr) {
+                                  dispatchEvent(env, h->observer, onEvent,
+                                                static_cast<jint>(event->event_id),
+                                                prop->name, value != nullptr ? value : "");
+                              }
+                          }
+                          break;
+                      }
+                      case MPV_EVENT_LOG_MESSAGE: {
+                          auto* msg = static_cast<mpv_event_log_message*>(event->data);
+                          if (msg != nullptr && onLog != nullptr) {
+                              std::string text(msg->text != nullptr ? msg->text : "");
+                              while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+                                  text.pop_back();
+                              }
+                              jstring jLevel = newSafeJString(env, msg->level != nullptr ? msg->level : "info");
+                              jstring jText = newSafeJString(env, text.c_str());
+                              env->CallVoidMethod(h->observer, onLog, jLevel, jText);
+                              if (jLevel != nullptr) env->DeleteLocalRef(jLevel);
+                              if (jText != nullptr) env->DeleteLocalRef(jText);
+                          }
+                          break;
+                      }
+                      case MPV_EVENT_END_FILE: {
+                          auto* end = static_cast<mpv_event_end_file*>(event->data);
+                          const std::string reason = end != nullptr
+                                                     ? std::to_string(static_cast<int>(end->reason))
+                                                     : std::string();
+                          if (onEvent != nullptr) {
+                              dispatchEvent(env, h->observer, onEvent,
+                                            static_cast<jint>(event->event_id), nullptr, reason.c_str());
+                          }
+                          break;
+                      }
+                      default:
+                          if (onEvent != nullptr) {
+                              dispatchEvent(env, h->observer, onEvent,
+                                            static_cast<jint>(event->event_id), nullptr, nullptr);
+                          }
+                          break;
+                  }
+                  if (env->ExceptionCheck()) {
+                      env->ExceptionClear();
+                  }
+                  env->PopLocalFrame(nullptr);
+              }
+
+              if (cls != nullptr) env->DeleteLocalRef(cls);
+              g_vm->DetachCurrentThread();
+          }
+
+          } // namespace
+
+          extern "C" {
+
+          JNIEXPORT jlong JNICALL
+          Java_com_fabiangs_mpvworkstation_playback_MpvNative_create(JNIEnv* env, jobject, jobject observer) {
+              if (g_vm == nullptr) {
+                  env->GetJavaVM(&g_vm);
+              }
+              auto* handle = new MpvHandle();
+              handle->mpv = mpv_create();
+              if (handle->mpv == nullptr) {
+                  delete handle;
+                  LOGW("mpv_create() failed");
+                  return 0;
+              }
+              handle->observer = env->NewGlobalRef(observer);
+              LOGI("mpv handle created");
+              return reinterpret_cast<jlong>(handle);
+          }
+
+          JNIEXPORT jint JNICALL
+          Java_com_fabiangs_mpvworkstation_playback_MpvNative_initialize(JNIEnv*, jobject, jlong handleRaw) {
+              MpvHandle* h = toHandle(handleRaw);
+              if (h == nullptr || h->mpv == nullptr) {
+                  return MPV_ERROR_INVALID_PARAMETER;
+              }
+              mpv_request_log_messages(h->mpv, "info");
+              int rc = mpv_initialize(h->mpv);
+              if (rc >= 0 && !h->eventThread.joinable()) {
+                  h->eventThread = std::thread(eventLoop, h);
+              }
+              return rc;
+          }
+
+          JNIEXPORT void JNICALL
+          Java_com_fabiangs_mpvworkstation_playback_MpvNative_destroy(JNIEnv* env, jobject, jlong handleRaw) {
+              MpvHandle* h = toHandle(handleRaw);
+              if (h == nullptr) {
+                  return;
+              }
+              h->shuttingDown.store(true);
+              if (h->mpv != nullptr) {
+                  mpv_wakeup(h->mpv);
+              }
+              if (h->eventThread.joinable()) {
+                  h->eventThread.join();
+              }
+              if (h->mpv != nullptr) {
+                  mpv_terminate_destroy(h->mpv);
+              }
+              if (h->observer != nullptr) {
+                  env->DeleteGlobalRef(h->observer);
+              }
+              delete h;
+              LOGI("mpv handle destroyed");
+          }
+
+          JNIEXPORT jint JNICALL
+          Java_com_fabiangs_mpvworkstation_playback_MpvNative_commandString(
+                  JNIEnv* env, jobject, jlong handleRaw, jstring command) {
+              MpvHandle* h = toHandle(handleRaw);
+              if (h == nullptr || h->mpv == nullptr || command == nullptr) {
+                  return MPV_ERROR_INVALID_PARAMETER;
+             
