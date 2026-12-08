@@ -101,6 +101,19 @@ android {
         jniLibs {
             // libmpv is mmapped directly from the APK: keep it uncompressed.
             useLegacyPackaging = false
+            // Both NDK-matched jniLibs and CMake c++_shared ship libc++_shared.so.
+            pickFirsts += setOf("**/libc++_shared.so")
+            // Never bundle NDK system stub libraries inside the APK.
+            excludes += setOf(
+                "**/libc.so",
+                "**/libdl.so",
+                "**/libm.so",
+                "**/libz.so",
+                "**/libandroid.so",
+                "**/libEGL.so",
+                "**/libOpenSLES.so",
+                "**/libmediandk.so"
+            )
         }
         resources {
             excludes += setOf("META-INF/*.kotlin_module", "META-INF/DEPENDENCIES")
