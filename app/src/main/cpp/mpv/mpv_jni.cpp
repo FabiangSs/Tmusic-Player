@@ -1,27 +1,13 @@
-/**
- * Minimal, audio-focused libmpv JNI bridge.
- *
- * Design notes:
- *  - Exactly one mpv_handle is created by Kotlin (PlaybackEngine) and shared by
- *    the UI, the foreground service and the terminal. The terminal never opens
- *    a second client: it issues commands through this same handle.
- *  - No video output is configured (vo=null, vid=no), so no render thread or
- *    OpenGL context is needed. libmpv drives an AudioTrack output internally.
- *  - Property observation is done in string format (MPV_FORMAT_STRING), which
- *    is safe to read from the event thread without extra locking.
- *  - Every JNI entry point is cheap; blocking work stays inside libmpv.
- *
- * The client API version used here is whatever the bundled mpv provides
- * (mpv_client_api_version() is exposed to Kotlin for diagnostics).
- */
 #include <jni.h>
 #include <mpv/client.h>
 #include <android/log.h>
 
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 #define LOG_TAG "MpvJni"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -42,10 +28,47 @@ MpvHandle* toHandle(jlong handle) {
     return reinterpret_cast<MpvHandle*>(handle);
 }
 
+jstring newSafeJString(JNIEnv* env, const char* utf8) {
+    if (utf8 == nullptr) {
+        return nullptr;
+    }
+    std::vector<jchar> out;
+    const auto* s = reinterpret_cast<const uint8_t*>(utf8);
+    while (*s != 0) {
+        uint32_t cp = 0xFFFD;
+        if (*s < 0x80) {
+            cp = *s++;
+        } else if ((*s & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+            cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F);
+            s += 2;
+        } else if ((*s & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+            cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
+            s += 3;
+        } else if ((*s & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 &&
+                   (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+            cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) |
+                 ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
+            s += 4;
+        } else {
+            ++s;
+        }
+        if (cp <= 0xFFFF) {
+            out.push_back(static_cast<jchar>(cp));
+        } else if (cp <= 0x10FFFF) {
+            cp -= 0x10000;
+            out.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            out.push_back(static_cast<jchar>(0xFFFD));
+        }
+    }
+    return env->NewString(out.data(), static_cast<jsize>(out.size()));
+}
+
 void dispatchEvent(JNIEnv* env, jobject observer, jmethodID mid,
                    jint type, const char* name, const char* data) {
-    jstring jName = name != nullptr ? env->NewStringUTF(name) : nullptr;
-    jstring jData = data != nullptr ? env->NewStringUTF(data) : nullptr;
+    jstring jName = newSafeJString(env, name);
+    jstring jData = newSafeJString(env, data);
     env->CallVoidMethod(observer, mid, type, jName, jData);
     if (jName != nullptr) env->DeleteLocalRef(jName);
     if (jData != nullptr) env->DeleteLocalRef(jData);
@@ -53,10 +76,7 @@ void dispatchEvent(JNIEnv* env, jobject observer, jmethodID mid,
 
 void eventLoop(MpvHandle* h) {
     JNIEnv* env = nullptr;
-    // JNI's cross-platform signature uses void** for the out-parameter.
-    if (g_vm == nullptr ||
-        g_vm->AttachCurrentThread(reinterpret_cast<void**>(&env), nullptr) != JNI_OK ||
-        env == nullptr) {
+    if (g_vm == nullptr || g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
         return;
     }
 
@@ -77,7 +97,9 @@ void eventLoop(MpvHandle* h) {
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
         }
-        env->PushLocalFrame(8);
+        if (env->PushLocalFrame(8) < 0) {
+            continue;
+        }
         switch (event->event_id) {
             case MPV_EVENT_PROPERTY_CHANGE: {
                 auto* prop = static_cast<mpv_event_property*>(event->data);
@@ -98,8 +120,8 @@ void eventLoop(MpvHandle* h) {
                     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
                         text.pop_back();
                     }
-                    jstring jLevel = env->NewStringUTF(msg->level != nullptr ? msg->level : "info");
-                    jstring jText = env->NewStringUTF(text.c_str());
+                    jstring jLevel = newSafeJString(env, msg->level != nullptr ? msg->level : "info");
+                    jstring jText = newSafeJString(env, text.c_str());
                     env->CallVoidMethod(h->observer, onLog, jLevel, jText);
                     if (jLevel != nullptr) env->DeleteLocalRef(jLevel);
                     if (jText != nullptr) env->DeleteLocalRef(jText);
@@ -124,6 +146,9 @@ void eventLoop(MpvHandle* h) {
                 }
                 break;
         }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
         env->PopLocalFrame(nullptr);
     }
 
@@ -136,7 +161,7 @@ void eventLoop(MpvHandle* h) {
 extern "C" {
 
 JNIEXPORT jlong JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeCreate(JNIEnv* env, jobject, jobject observer) {
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_create(JNIEnv* env, jobject, jobject observer) {
     if (g_vm == nullptr) {
         env->GetJavaVM(&g_vm);
     }
@@ -148,23 +173,26 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeCreate(JNIEnv* env, jo
         return 0;
     }
     handle->observer = env->NewGlobalRef(observer);
-    handle->eventThread = std::thread(eventLoop, handle);
     LOGI("mpv handle created");
     return reinterpret_cast<jlong>(handle);
 }
 
 JNIEXPORT jint JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeInitialize(JNIEnv*, jobject, jlong handleRaw) {
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_initialize(JNIEnv*, jobject, jlong handleRaw) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr) {
         return MPV_ERROR_INVALID_PARAMETER;
     }
     mpv_request_log_messages(h->mpv, "info");
-    return mpv_initialize(h->mpv);
+    int rc = mpv_initialize(h->mpv);
+    if (rc >= 0 && !h->eventThread.joinable()) {
+        h->eventThread = std::thread(eventLoop, h);
+    }
+    return rc;
 }
 
 JNIEXPORT void JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeDestroy(JNIEnv* env, jobject, jlong handleRaw) {
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_destroy(JNIEnv* env, jobject, jlong handleRaw) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr) {
         return;
@@ -187,7 +215,7 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeDestroy(JNIEnv* env, j
 }
 
 JNIEXPORT jint JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeCommandString(
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_commandString(
         JNIEnv* env, jobject, jlong handleRaw, jstring command) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr || command == nullptr) {
@@ -203,7 +231,7 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeCommandString(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeSetOptionString(
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_setOptionString(
         JNIEnv* env, jobject, jlong handleRaw, jstring name, jstring value) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr || name == nullptr) {
@@ -218,7 +246,7 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeSetOptionString(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeSetPropertyString(
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_setPropertyString(
         JNIEnv* env, jobject, jlong handleRaw, jstring name, jstring value) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr || name == nullptr || value == nullptr) {
@@ -233,7 +261,7 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeSetPropertyString(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeGetPropertyString(
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_getPropertyString(
         JNIEnv* env, jobject, jlong handleRaw, jstring name) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr || name == nullptr) {
@@ -245,13 +273,13 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeGetPropertyString(
     if (value == nullptr) {
         return nullptr;
     }
-    jstring result = env->NewStringUTF(value);
+    jstring result = newSafeJString(env, value);
     mpv_free(value);
     return result;
 }
 
 JNIEXPORT jint JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeObserveProperty(
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_observeProperty(
         JNIEnv* env, jobject, jlong handleRaw, jstring name) {
     MpvHandle* h = toHandle(handleRaw);
     if (h == nullptr || h->mpv == nullptr || name == nullptr) {
@@ -264,12 +292,12 @@ Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeObserveProperty(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeErrorString(JNIEnv* env, jobject, jint code) {
-    return env->NewStringUTF(mpv_error_string(code));
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_errorString(JNIEnv* env, jobject, jint code) {
+    return newSafeJString(env, mpv_error_string(code));
 }
 
 JNIEXPORT jlong JNICALL
-Java_com_fabiangs_mpvworkstation_playback_MpvNative_nativeClientApiVersion(JNIEnv*, jobject) {
+Java_com_fabiangs_mpvworkstation_playback_MpvNative_clientApiVersion(JNIEnv*, jobject) {
     return static_cast<jlong>(mpv_client_api_version());
 }
 
