@@ -27,7 +27,7 @@ on:
         description: Space separated mpv-android architectures
         type: string
         required: false
-        default: "arm64 armv7l x86_64"
+        default: "arm64"
   workflow_dispatch:
     inputs:
       mpv_android_ref:
@@ -64,7 +64,7 @@ jobs:
       - name: Build matrix JSON
         id: matrix
         env:
-          ARCHS: ${{ inputs.archs || 'arm64 armv7l x86_64' }}
+          ARCHS: ${{ inputs.archs || 'arm64' }}
         run: |
           set -euo pipefail
           matrix='{"include":['
