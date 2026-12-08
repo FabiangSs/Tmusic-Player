@@ -24,7 +24,7 @@ on:
           - "arm64"
           - "arm64 armv7l"
           - "arm64 armv7l x86_64"
-        default: "arm64 armv7l x86_64"
+        default: "arm64"
       skip_native:
         description: Reuse cached/staged native libraries (no native build)
         type: boolean
@@ -46,7 +46,7 @@ jobs:
     if: ${{ !inputs.skip_native }}
     uses: ./.github/workflows/native-deps.yml
     with:
-      archs: ${{ inputs.archs || 'arm64 armv7l x86_64' }}
+      archs: ${{ inputs.archs || 'arm64' }}
       mpv_android_ref: master
       mpv_version: ""
 
